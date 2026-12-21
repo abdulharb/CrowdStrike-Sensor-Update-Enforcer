@@ -35,13 +35,13 @@ flowchart TD
     end
 
     subgraph F2["Foundry Function: enforce-grace-period"]
-        F2_START["POST /enforce-grace-period"] --> F2_CONFIG["Load config from env vars<br/>SOURCE_GROUP_ID<br/>FORCE_UPDATE_GROUP_ID<br/>GRACE_PERIOD_DAYS<br/>PLATFORMS<br/>TARGET_STANDING (optional)"]
+        F2_START["POST /enforce-grace-period"] --> F2_CONFIG["Load config from env vars<br/>SOURCE_GROUP_ID<br/>FORCE_UPDATE_GROUP_ID<br/>GRACE_PERIOD_DAYS<br/>MAX_HOSTS_PER_RUN<br/>PLATFORMS<br/>TARGET_STANDING (optional)"]
 
         F2_CONFIG --> F2_POLICY["Query sensor update policies<br/>SensorUpdatePolicies.query_combined_policies_v2(sort=precedence.asc)<br/>Highest-precedence enabled policy<br/>attached to SOURCE_GROUP_ID, per platform"]
 
         F2_POLICY --> F2_TARGET["Extract target standing from policy<br/>e.g. 'n-2'"]
 
-        F2_TARGET --> F2_COLLECTION["Query collection for current build<br/>at THAT standing per platform<br/>filter: platform:'Windows'+release_standing:'n-2'<br/>sort: first_seen_timestamp desc"]
+        F2_TARGET --> F2_COLLECTION["Query collection for current build<br/>at THAT standing per platform<br/>filter: platform:'Windows'+release_standing:'n-2'<br/>sort: standing_updated_timestamp desc"]
 
         COLLECTION -.->|read| F2_COLLECTION
 
@@ -61,7 +61,7 @@ flowchart TD
             B0 -->|"No: grace period active<br/>(normal policy still has time)"| B_SKIP["Skip - let maintenance<br/>window handle it"]
             B0 -->|"Yes: grace period expired<br/>(host missed its window)"| B1["Get members of SOURCE group<br/>filtered by platform"]
             B1 --> B2["For each member:<br/>- Skip if already in FORCE group<br/>- Skip if no usable agent_version<br/>- Skip if already at target version"]
-            B2 --> B3["Add stale hosts to FORCE group<br/>in batches of 500"]
+            B2 --> B3["Add up to MAX_HOSTS_PER_RUN stale hosts<br/>to FORCE group, in batches of 500<br/>(only if the force policy targets the same build)"]
         end
     end
 
@@ -132,6 +132,9 @@ pre-production checklist live in the [README](README.md#setup-guide).
 - **A collection lookup, source-group query, or add/remove batch fails:** that
   step is recorded in `errors`, the rest of the run continues, and the response
   is a 207. Only hosts whose add/remove call succeeded are reported as moved.
+- **The force group's policy can't deliver the target build** (missing,
+  disabled, outranked by the source policy, or a different target): cleanup
+  still runs, but that platform isn't enforced and the response is a 207.
 - **update-sensor-tracker can't read a record:** that build is skipped and
   reported, never recreated -- recreating it would reset its
   `standing_updated_timestamp` and restart the grace period.

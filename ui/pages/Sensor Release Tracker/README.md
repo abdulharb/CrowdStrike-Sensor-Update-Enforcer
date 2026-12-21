@@ -18,6 +18,7 @@ starting from the [Foundry React blueprint](https://github.com/CrowdStrike/found
 | `src/contexts/falcon-api-context.js` | Creates and connects the `FalconApi` instance |
 | `src/routes/home.jsx` | The dashboard |
 | `src/components/icons.jsx` | Inline SVG icons |
+| `src/components/load-error.jsx` | Error message with a retry button |
 | `src/styles.css` | Badge colors built from Toucan status tokens |
 | `src/dist/` | Build output. **This is what Foundry deploys** -- it is committed |
 
@@ -37,8 +38,8 @@ Then run `foundry ui run` from the **app root** and enable Development mode in
 the Falcon console's Developer tools.
 
 Opened outside the console (for example `src/dist/index.html` served locally),
-the page gives up waiting for Falcon after 3 seconds and shows sample data
-under a "Preview mode" banner.
+the page shows sample data under a "Preview mode" banner. Inside the console it
+never does: if the connection fails, it shows an error with a retry button.
 
 ## Build before deploying
 

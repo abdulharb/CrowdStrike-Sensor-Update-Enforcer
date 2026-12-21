@@ -3,7 +3,7 @@ import { FalconApiContext } from "../contexts/falcon-api-context";
 // Per-component imports: the '@shoelace-style/shoelace/dist/react' barrel
 // registers every Shoelace component and more than doubles the bundle.
 import SlSpinner from '@shoelace-style/shoelace/dist/react/spinner/index.js';
-import SlAlert from '@shoelace-style/shoelace/dist/react/alert/index.js';
+import { LoadError } from '../components/load-error';
 import {
   IconRefresh, IconSearch, IconX, IconWarning, IconChevron, IconCopy, IconCheck, IconSort,
 } from '../components/icons';
@@ -232,13 +232,12 @@ function compareVersions(a, b) {
 // ─── Main Component ──────────────────────────────────────────────
 
 function Home() {
-  const { falcon, isInitialized } = useContext(FalconApiContext);
+  const { falcon, isPreview } = useContext(FalconApiContext);
   const [data, setData] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
   const [loadWarning, setLoadWarning] = useState(null);
-  const [usingMockData, setUsingMockData] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
   const [exportStatus, setExportStatus] = useState('idle');
 
@@ -271,14 +270,11 @@ function Home() {
       setError(null);
       setLoadWarning(null);
 
-      if (!falcon.isConnected) {
-        console.log('Falcon not connected — using mock data for preview.');
-        setUsingMockData(true);
+      if (isPreview) {
         setData(MOCK_DATA);
         setLastUpdated(new Date());
         return;
       }
-      setUsingMockData(false);
 
       const col = falcon.collection({ collection: 'sensor_release_tracker' });
       const keysRes = await col.list({ limit: 500 });
@@ -317,16 +313,16 @@ function Home() {
       setLastUpdated(new Date());
     } catch (err) {
       console.error('Collection fetch error:', err);
-      setError('Unable to load sensor data. Make sure this is running inside the Falcon Console.');
+      setError('The sensor release collection could not be read.');
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [falcon]);
+  }, [falcon, isPreview]);
 
   useEffect(() => {
-    if (falcon && isInitialized) fetchData();
-  }, [falcon, isInitialized, fetchData]);
+    fetchData();
+  }, [fetchData]);
 
   // ── Export collection as JSON ──────────────────────────
   // Foundry's sandboxed iframe blocks downloads AND popups.
@@ -397,7 +393,12 @@ function Home() {
   const platformStats = useMemo(() => {
     const result = {};
     for (const key of Object.keys(PLATFORM)) {
-      const items = data.filter((d) => d.platform?.toLowerCase() === key);
+      // Latest promotion first, matching the enforcer: if an aged-out build was
+      // never demoted, two records can share a standing.
+      const promotedAt = (d) => d.standing_updated_timestamp || d.first_seen_timestamp || 0;
+      const items = data
+        .filter((d) => d.platform?.toLowerCase() === key)
+        .sort((a, b) => promotedAt(b) - promotedAt(a));
       const byStanding = (s) =>
         items.find((d) => d.release_standing === s && d.stage === 'prod') ||
         items.find((d) => d.release_standing === s);
@@ -481,7 +482,7 @@ function Home() {
         </header>
 
         {/* ── Preview-mode banner — never let sample data pass as live ── */}
-        {usingMockData && !loading && (
+        {isPreview && !loading && (
           <div className="inline-flex items-center gap-2 px-3 py-2 rounded border badge-medium type-xs font-medium" role="status">
             <IconWarning size={14} />
             Preview mode — showing sample data. Open this page inside the Falcon console to see live records.
@@ -495,21 +496,7 @@ function Home() {
             <p className="type-sm text-body-and-labels">Loading sensor data…</p>
           </div>
         ) : error ? (
-          <div className="max-w-xl mx-auto pt-8">
-            <SlAlert variant="danger" open>
-              <span slot="icon"><IconWarning size={18} /></span>
-              <div>
-                <strong className="block mb-1">Failed to load data</strong>
-                <span className="type-sm">{error}</span>
-              </div>
-            </SlAlert>
-            <button
-              onClick={() => fetchData()}
-              className="focusable interactive-primary rounded px-4 py-2 type-sm mt-4"
-            >
-              Try Again
-            </button>
-          </div>
+          <LoadError title="Failed to load data" message={error} onRetry={() => fetchData()} />
         ) : (
           <>
             {/* ── Platform Cards — current N hero + N-1/N-2 trail + posture ── */}

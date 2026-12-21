@@ -39,6 +39,12 @@ VALID_PLATFORMS = set(PLATFORM_FQL_MAP)
 DEFAULT_GRACE_PERIOD_DAYS = 3
 MAX_GRACE_PERIOD_DAYS = 90
 
+# Most hosts moved into the force group in one run, across all platforms. The
+# force policy has no blackout window, so this bounds how many hosts can start
+# updating during business hours at once. 0 = no limit.
+DEFAULT_MAX_HOSTS_PER_RUN = 500
+MAX_HOSTS_PER_RUN_LIMIT = 100_000
+
 # Max device IDs per perform_group_action call
 BATCH_SIZE = 500
 
@@ -137,18 +143,18 @@ def paginate(
 # Configuration
 # ---------------------------------------------------------------------------
 
-def _parse_grace_days(value: Any, source: str) -> int:
-    invalid = f"{source} must be an integer between 0 and {MAX_GRACE_PERIOD_DAYS} (got {value!r})"
+def _parse_int(value: Any, source: str, maximum: int) -> int:
+    invalid = f"{source} must be an integer between 0 and {maximum} (got {value!r})"
     if isinstance(value, bool):
         raise ValueError(invalid)
     try:
-        days = int(value)
+        number = int(value)
     except (TypeError, ValueError):
         raise ValueError(invalid) from None
     # Negative grace would mean "enforce immediately", which is never intended.
-    if not 0 <= days <= MAX_GRACE_PERIOD_DAYS:
+    if not 0 <= number <= maximum:
         raise ValueError(invalid)
-    return days
+    return number
 
 
 def _parse_platforms(value: Any, source: str) -> List[str]:
@@ -186,10 +192,13 @@ def load_config(body: Dict[str, Any], logger: Logger) -> Dict[str, Any]:
         raise ValueError("SOURCE_GROUP_ID and FORCE_UPDATE_GROUP_ID must be different host groups")
 
     if "grace_period_days" in body:
-        grace_period_days = _parse_grace_days(body["grace_period_days"], "grace_period_days")
+        grace_period_days = _parse_int(body["grace_period_days"], "grace_period_days", MAX_GRACE_PERIOD_DAYS)
     else:
         env_grace = os.environ.get("GRACE_PERIOD_DAYS", "").strip() or DEFAULT_GRACE_PERIOD_DAYS
-        grace_period_days = _parse_grace_days(env_grace, "GRACE_PERIOD_DAYS")
+        grace_period_days = _parse_int(env_grace, "GRACE_PERIOD_DAYS", MAX_GRACE_PERIOD_DAYS)
+
+    env_max_hosts = os.environ.get("MAX_HOSTS_PER_RUN", "").strip() or DEFAULT_MAX_HOSTS_PER_RUN
+    max_hosts_per_run = _parse_int(env_max_hosts, "MAX_HOSTS_PER_RUN", MAX_HOSTS_PER_RUN_LIMIT)
 
     if "platforms" in body:
         platforms = _parse_platforms(body["platforms"], "platforms")
@@ -207,13 +216,14 @@ def load_config(body: Dict[str, Any], logger: Logger) -> Dict[str, Any]:
         raise ValueError(f"dry_run must be true or false (got {dry_run!r})")
 
     logger.info(f"Config: grace_period_days={grace_period_days}, platforms={platforms}, "
-                f"dry_run={dry_run}, source_group={source_group_id[:8]}..., "
+                f"max_hosts_per_run={max_hosts_per_run}, dry_run={dry_run}, source_group={source_group_id[:8]}..., "
                 f"force_group={force_group_id[:8]}..., "
                 f"target_standing_override={target_standing_override}")
     return {
         "source_group_id": source_group_id,
         "force_group_id": force_group_id,
         "grace_period_days": grace_period_days,
+        "max_hosts_per_run": max_hosts_per_run,
         "platforms": platforms,
         "target_standing_override": target_standing_override,
         "dry_run": dry_run,
@@ -257,38 +267,36 @@ def has_known_version(version: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Source policy detection
+# Policy detection
 # ---------------------------------------------------------------------------
 
-def get_source_policy_targets(
-    falcon_sensor: SensorUpdatePolicies,
-    source_group_id: str,
-    target_standing_override: Optional[str],
-    logger: Logger
-) -> Dict[str, Dict[str, Any]]:
-    """
-    Find the sensor update policy that governs the source host group on each
-    platform, and the release standing it targets.
+def fetch_policies(falcon_sensor: SensorUpdatePolicies, logger: Logger) -> List[Dict[str, Any]]:
+    """All sensor update policies, highest precedence first. Raises FalconAPIError.
 
-    Policies are requested in precedence order (highest priority first), so
-    the first enabled policy attached to the source group for a platform is
-    the one its hosts actually receive. If that policy is pinned to a specific
-    build (no release standing), the platform is skipped rather than falling
-    back to a lower-precedence policy the hosts don't get. TARGET_STANDING
-    overrides the standing for every platform.
-
-    Returns: {platform_key: {"target_standing": str, "policy_name": str, ...}}
-    Raises FalconAPIError if the policy query fails.
+    The live response omits the precedence value, so list order is the only
+    precedence signal.
     """
     policies = paginate(falcon_sensor.query_combined_policies_v2,
                         "Query sensor update policies", logger, sort="precedence.asc")
     logger.info(f"Fetched {len(policies)} sensor update policies")
+    return policies
 
-    targets: Dict[str, Dict[str, Any]] = {}
-    seen_platforms: Set[str] = set()
-    for policy in policies:
+
+def find_governing_policies(
+    policies: List[Dict[str, Any]],
+    group_id: str,
+    logger: Logger
+) -> Dict[str, Tuple[int, Dict[str, Any]]]:
+    """
+    The policy a host group actually receives on each platform: the first
+    enabled one attached to it, given policies in precedence order.
+
+    Returns: {platform_key: (rank, policy)}, where a lower rank wins.
+    """
+    governing: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+    for rank, policy in enumerate(policies):
         group_ids = {g.get("id") for g in policy.get("groups") or [] if isinstance(g, dict)}
-        if source_group_id not in group_ids:
+        if group_id not in group_ids:
             continue
 
         policy_name = policy.get("name", "")
@@ -298,12 +306,34 @@ def get_source_policy_targets(
         # CrowdStrike ignores disabled policies, so do we.
         if policy.get("enabled") is False:
             logger.info(f"{platform_key}: ignoring disabled policy '{policy_name}'")
-            continue
-        if platform_key in seen_platforms:
+        elif platform_key in governing:
             log_debug(logger, f"{platform_key}: ignoring lower-precedence policy '{policy_name}'")
-            continue
-        seen_platforms.add(platform_key)
+        else:
+            governing[platform_key] = (rank, policy)
+    return governing
 
+
+def get_source_policy_targets(
+    policies: List[Dict[str, Any]],
+    source_group_id: str,
+    target_standing_override: Optional[str],
+    logger: Logger
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Find the sensor update policy that governs the source host group on each
+    platform, and the release standing it targets.
+
+    If the governing policy is pinned to a specific build (no release
+    standing), the platform is skipped rather than falling back to a
+    lower-precedence policy the hosts don't get. TARGET_STANDING overrides the
+    standing for every platform.
+
+    Returns: {platform_key: {"target_standing": str, "policy_name": str, ...}}
+    """
+    targets: Dict[str, Dict[str, Any]] = {}
+    for platform_key, (rank, policy) in find_governing_policies(
+            policies, source_group_id, logger).items():
+        policy_name = policy.get("name", "")
         settings = policy.get("settings") or {}
         build_str = settings.get("build", "")
         sensor_version = settings.get("sensor_version", "")
@@ -327,6 +357,7 @@ def get_source_policy_targets(
             "target_standing": standing,
             "policy_sensor_version": sensor_version,
             "policy_build_string": build_str,
+            "rank": rank,
         }
         logger.info(f"{platform_key}: policy '{policy_name}' targets standing '{standing}' "
                     f"(build={build_str}, version={sensor_version})")
@@ -334,6 +365,58 @@ def get_source_policy_targets(
     if not targets:
         logger.error(f"No usable sensor update policy found for source group {source_group_id}")
     return targets
+
+
+def find_force_policy_problems(
+    policies: List[Dict[str, Any]],
+    force_group_id: str,
+    policy_targets: Dict[str, Dict[str, Any]],
+    target_versions: Dict[str, Dict[str, Any]],
+    logger: Logger
+) -> Dict[str, str]:
+    """
+    Check that the force group's own policy would take hosts to the target.
+
+    Without this, a missing, disabled, outranked or mismatched force policy
+    leaves hosts stuck in the force group, or updates them to the wrong build.
+
+    Returns {platform_key: problem} for each platform that must not be enforced.
+    """
+    force_policies = find_governing_policies(policies, force_group_id, logger)
+    problems: Dict[str, str] = {}
+
+    for platform, version_info in target_versions.items():
+        source = policy_targets[platform]
+        standing = source["target_standing"]
+        if platform not in force_policies:
+            problems[platform] = (f"{platform}: no enabled sensor update policy is attached to "
+                                  f"FORCE_UPDATE_GROUP_ID, so hosts moved there would not update")
+            continue
+
+        rank, policy = force_policies[platform]
+        name = policy.get("name", "")
+        if rank > source["rank"]:
+            problems[platform] = (f"{platform}: force policy '{name}' has lower precedence than source "
+                                  f"policy '{source['policy_name']}', so it would never apply")
+            continue
+        if rank == source["rank"]:
+            logger.warning(f"{platform}: source and force groups share policy '{name}'; moving "
+                           f"hosts to the force group changes nothing")
+
+        settings = policy.get("settings") or {}
+        force_standing = parse_build_string(settings.get("build", ""))["release_standing"]
+        force_version = settings.get("sensor_version", "")
+        # A force policy pinned to a build has no standing, but is fine if it
+        # is exactly the target build.
+        pinned_to_target = (
+            force_standing == "untagged" and has_known_version(force_version)
+            and parse_version(force_version) == parse_version(version_info["sensor_version"])
+        )
+        if force_standing != standing and not pinned_to_target:
+            problems[platform] = (f"{platform}: force policy '{name}' targets '{force_standing}' "
+                                  f"({force_version or 'no version'}) but the source target is "
+                                  f"'{standing}' ({version_info['sensor_version']})")
+    return problems
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +459,10 @@ def get_target_versions(
         try:
             resp = storage.SearchObjects(
                 filter=f"platform:'{platform_fql}'+release_standing:'{standing}'",
-                sort="first_seen_timestamp|desc",
+                # Newest promotion, not newest build: if an aged-out build was
+                # never demoted, two records share this standing and only the
+                # promotion date says which one is current.
+                sort="standing_updated_timestamp|desc",
                 collection_name=COLLECTION_NAME,
                 limit=1,
             )
@@ -604,11 +690,16 @@ def enforce_platform(
     platform: str,
     policy_target: Dict[str, Any],
     version_info: Dict[str, Any],
+    force_policy_unusable: bool,
     force_member_ids: Set[str],
+    host_budget: Optional[int],
     now: int,
     logger: Logger
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, str]]]:
-    """Phase B for one platform. Returns (platform_detail, added_devices, errors)."""
+    """Phase B for one platform. Returns (platform_detail, added_devices, errors).
+
+    host_budget is how many hosts this run may still move (None = no limit).
+    """
     target_version = version_info.get("sensor_version", "")
     promoted_at = version_info.get("standing_updated_timestamp", 0)
     detail = {
@@ -622,6 +713,7 @@ def enforce_platform(
         "days_since_release": 0,
         "stale_hosts_found": 0,
         "hosts_added": 0,
+        "hosts_deferred": 0,
     }
 
     if not version_info:
@@ -652,6 +744,9 @@ def enforce_platform(
                     f"{grace_period_days} days) - skipping enforcement")
         return detail, [], []
 
+    if force_policy_unusable:
+        return detail, [], []  # already logged and reported as an error
+
     logger.info(f"{platform}: grace period expired ({detail['days_since_release']} days >= "
                 f"{grace_period_days} days) - finding stale hosts in source group")
     try:
@@ -666,6 +761,14 @@ def enforce_platform(
 
     stale = find_stale_hosts(members, target_version, force_member_ids, logger)
     detail["stale_hosts_found"] = len(stale)
+
+    if host_budget is not None and len(stale) > host_budget:
+        # Farthest behind first; the rest are picked up by later runs.
+        stale.sort(key=lambda d: parse_version(d.get("agent_version", "")))
+        detail["hosts_deferred"] = len(stale) - host_budget
+        stale = stale[:host_budget]
+        logger.warning(f"{platform}: MAX_HOSTS_PER_RUN reached - moving {len(stale)} hosts, "
+                       f"deferring {detail['hosts_deferred']} to later runs")
 
     added_ids, errors = batch_modify_group(
         falcon_hg, cfg["force_group_id"], [d["device_id"] for d in stale],
@@ -695,8 +798,9 @@ def run_enforcement(cfg: Dict[str, Any], logger: Logger) -> Response:
     falcon_sensor = SensorUpdatePolicies()
 
     # --- Detect source policy targets ---
+    policies = fetch_policies(falcon_sensor, logger)
     policy_targets = get_source_policy_targets(
-        falcon_sensor, cfg["source_group_id"], cfg["target_standing_override"], logger
+        policies, cfg["source_group_id"], cfg["target_standing_override"], logger
     )
     if not policy_targets:
         return error_response(
@@ -740,12 +844,21 @@ def run_enforcement(cfg: Dict[str, Any], logger: Logger) -> Response:
     # Hosts just removed in Phase A are at the target, so they can't be stale;
     # excluding every current force-group member is enough.
     force_member_ids = {m["device_id"] for m in force_members if m.get("device_id")}
+    force_policy_problems = find_force_policy_problems(
+        policies, cfg["force_group_id"], policy_targets, target_versions, logger
+    )
+    for problem in force_policy_problems.values():
+        logger.error(f"{problem} - skipping enforcement")
+        errors.append({"operation": "check-force-policy", "error": problem})
+
+    max_hosts = cfg["max_hosts_per_run"]
     platform_details = []
     added_hosts = []
     for platform in platforms:
         detail, added, platform_errors = enforce_platform(
             falcon_hg, cfg, platform, policy_targets.get(platform, {}),
-            target_versions.get(platform, {}), force_member_ids, now, logger
+            target_versions.get(platform, {}), platform in force_policy_problems, force_member_ids,
+            max_hosts - len(added_hosts) if max_hosts else None, now, logger
         )
         platform_details.append(detail)
         added_hosts.extend(_host_summary(d) for d in added)
@@ -772,7 +885,7 @@ def run_enforcement(cfg: Dict[str, Any], logger: Logger) -> Response:
             "policy_targets": {k: v["target_standing"] for k, v in policy_targets.items()},
             "cleanup": cleanup_result,
             "enforcement": enforcement_result,
-            "errors": errors or None,
+            "errors": errors,
         },
     )
 

@@ -289,7 +289,7 @@ def track_builds(platforms: List[str], stage: str, logger: Logger) -> Response:
             "new_entries": new_entries,
             "updated_entries": updated_entries,
             "skipped_entries": skipped_entries,
-            "errors": errors or None,
+            "errors": errors,
         },
     )
 
