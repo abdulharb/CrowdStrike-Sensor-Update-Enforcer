@@ -13,7 +13,7 @@ You have a sensor update policy with a maintenance window (e.g., no updates betw
 
 ## The Solution
 
-This app gives hosts a configurable grace period after a new sensor version appears at the policy's target standing. If a host hasn't updated by the time the grace period expires, it gets added to a "force update" host group whose policy pushes the update on the next cloud connection -- regardless of time of day.
+This app gives hosts a configurable grace period after a new sensor build reaches the policy's target standing. If a host hasn't updated by the time the grace period expires, it gets added to a "force update" host group whose policy pushes the update on the next cloud connection -- regardless of time of day.
 
 Once the host is updated, the app automatically removes it from the force group.
 
@@ -32,15 +32,20 @@ Two Foundry Functions run on a bundled scheduled workflow (every 4 hours):
 
 ### 1. update-sensor-tracker
 
-Polls the CrowdStrike sensor builds API and records when new versions appear at each release standing (N, N-1, N-2) in a Foundry Collection with timestamps. This collection is the source of truth for when a version first appeared -- which is how the grace period is calculated.
+Polls the CrowdStrike sensor builds API and keeps one record per build in a Foundry Collection: its current release standing (N, N-1, N-2, or untagged once it ages out), when it was first seen, when it reached its current standing, and its standing history. The "reached its current standing" timestamp is what the grace period counts from.
 
 ### 2. enforce-grace-period
 
-Reads the source host group's sensor update policy to determine the target standing (e.g., N-2), then runs in two phases:
+Reads the source host group's sensor update policy to determine the target standing (e.g., N-2), then runs in two phases. If several policies are attached to the source group for a platform, the highest-precedence **enabled** one is used -- the one those hosts actually receive. If that policy pins a specific build (no standing), the platform is skipped unless `TARGET_STANDING` is set.
 
 **Phase A - Cleanup (always runs):** Checks hosts in the force update group. If a host's sensor version now meets the source policy's target, it gets removed from the force group -- back to the normal maintenance-window-only policy.
 
-**Phase B - Enforcement (after grace period):** Looks up when the current build at the target standing first appeared in the collection. If the grace period has expired, finds hosts in the source group that are still behind and adds them to the force update group in batches.
+**Phase B - Enforcement (after grace period):** Looks up when the current build at the target standing was promoted to that standing. If the grace period has expired, finds hosts in the source group that are still behind and adds them to the force update group in batches. Hosts that report no usable sensor version are logged and skipped, never forced.
+
+Two safeguards apply to Phase B:
+
+- **Host limit:** at most `MAX_HOSTS_PER_RUN` hosts (default 500) move per run, farthest behind first. The rest wait for later runs and are reported as `hosts_deferred`.
+- **Force policy check:** a platform is skipped, with an entry in `errors`, unless the force group has an enabled policy that ranks above the source policy and targets the same build.
 
 ### Sensor Release Tracker UI
 
@@ -86,6 +91,7 @@ environment_variables:
   SOURCE_GROUP_ID: "your-source-group-id-here"
   FORCE_UPDATE_GROUP_ID: "your-force-group-id-here"
   GRACE_PERIOD_DAYS: "3"
+  MAX_HOSTS_PER_RUN: "500"
   PLATFORMS: "windows"
   DEBUG_MODE: "false"
 ```
@@ -94,17 +100,20 @@ environment_variables:
 |----------|----------|---------|-------------|
 | `SOURCE_GROUP_ID` | Yes | | Host group ID with the maintenance-window policy |
 | `FORCE_UPDATE_GROUP_ID` | Yes | | Host group ID with the force-update policy (no blackout) |
-| `GRACE_PERIOD_DAYS` | No | `3` | Days to wait after a new version appears before forcing updates (0-90) |
-| `PLATFORMS` | No | `windows` | Comma-separated platforms to enforce: `windows`, `mac`, `linux` |
-| `TARGET_STANDING` | No | | Override the standing detected from the source policy (e.g., `n-2`). Needed when the source policy's build string is untagged |
+| `GRACE_PERIOD_DAYS` | No | `3` | Days to wait after a build reaches the target standing before forcing updates (0-90). An invalid value fails the run instead of falling back to the default |
+| `MAX_HOSTS_PER_RUN` | No | `500` | Most hosts moved into the force group per run, across all platforms (0-100000). `0` removes the limit |
+| `PLATFORMS` | No | `windows` | Comma-separated platforms to enforce: `windows`, `mac`, `linux` (case-insensitive) |
+| `TARGET_STANDING` | No | | Override the standing detected from the source policy (`n`, `n-1`, `n-2`). Needed when the source policy pins a specific build |
 | `DEBUG_MODE` | No | `false` | Enable verbose debug logging |
 
 ### Step 5: Build the UI and Deploy
 
 The manifest deploys the UI's `dist/` output as-is, so build it first:
 
+From the repository root:
+
 ```bash
-cd "Sensor Update Enforcer/ui/pages/Sensor Release Tracker"
+cd "ui/pages/Sensor Release Tracker"
 pnpm install && pnpm build
 cd ../../..
 foundry apps deploy --change-type Patch --change-log "description of changes"
@@ -199,7 +208,7 @@ POST /update-sensor-tracker
     "new_entries": [...],
     "updated_entries": [...],
     "skipped_entries": [...],
-    "errors": null
+    "errors": []
 }
 ```
 
@@ -232,13 +241,14 @@ POST /update-sensor-tracker
             "grace_period_expired": true,
             "days_since_release": 4.2,
             "stale_hosts_found": 3,
-            "hosts_added": 3
+            "hosts_added": 3,
+            "hosts_deferred": 0
         }],
         "added_hosts": [
             {"device_id": "def456", "hostname": "LAPTOP-2", "platform": "Windows", "agent_version": "7.13.20103"}
         ]
     },
-    "errors": null
+    "errors": []
 }
 ```
 
@@ -255,6 +265,23 @@ The app requires these OAuth scopes (configured in `manifest.yml`):
 | `host-group:read` | Query group membership |
 | `host-group:write` | Add/remove hosts from the force update group |
 
+### Restrict Who Can Use the App
+
+As committed, every artifact has `permissions: []`, so any Falcon console user in your CID can open the page and read **and write** the collection. The enforcer trusts the timestamps stored there. To limit access to one role:
+
+1. Create the permission and its role with the Foundry CLI (it generates the IDs in `manifest.yml`):
+
+   ```bash
+   foundry auth permissions create --key "sensor-enforcer:access" \
+     --name "Sensor Update Enforcer Access" --description "Access to Sensor Update Enforcer" \
+     --role-name "Sensor Update Enforcer Operator" --role-description "Operates Sensor Update Enforcer" \
+     --no-prompt
+   ```
+
+2. Add `"sensor-enforcer:access"` to the `permissions` list of the collection, the UI page, its navigation link and both functions.
+3. Deploy, then assign the role to yourself and your operators in the console **before** releasing, so you don't lock yourselves out.
+4. Release, then trigger the scheduled workflow once and confirm both functions still succeed.
+
 ---
 
 ## Pre-Production Checklist
@@ -267,6 +294,7 @@ The app requires these OAuth scopes (configured in `manifest.yml`):
 - [ ] `FORCE_UPDATE_GROUP_ID` is set to the correct host group ID
 - [ ] UI built (`pnpm build`) and app deployed with `foundry apps deploy --change-type ... --change-log ...`
 - [ ] `update-sensor-tracker` has been run at least once (collection has data)
+- [ ] Access restricted to a role (see [Restrict Who Can Use the App](#restrict-who-can-use-the-app))
 - [ ] Dry run of `enforce-grace-period` returns expected results
 - [ ] The bundled scheduled workflow ("Sensor Update Enforcer - Scheduled") is active
 
@@ -279,26 +307,53 @@ The app requires these OAuth scopes (configured in `manifest.yml`):
 - Verify the source group's policy has a tagged build string (not untagged) -- or set the `TARGET_STANDING` env var to specify the standing manually
 
 **Hosts aren't being added to the force group**
-- Check that `GRACE_PERIOD_DAYS` has elapsed since the version first appeared
+- Check that `GRACE_PERIOD_DAYS` has elapsed since the target build was promoted to its standing (`days_since_release` in the response's `platform_details`)
 - Use `dry_run: true` to see what the app would do
 - Verify `SOURCE_GROUP_ID` points to the correct group
 - Check that the source policy is actually attached to the source group
+- If `hosts_deferred` is above 0, the run hit `MAX_HOSTS_PER_RUN`; the remaining hosts move in later runs
+- A `check-force-policy` entry in `errors` means the force group's policy is missing, disabled, outranked by the source policy, or targets a different build
 
 **Hosts aren't being removed after updating**
 - Phase A cleanup runs every cycle -- it will catch up on the next scheduled run
 - Verify the host's `agent_version` actually meets the target (check the response)
 - Hosts on platforms not listed in `PLATFORMS` are skipped
 
+**A platform is skipped with "pinned to build ... with no release standing"**
+- The highest-precedence enabled policy on the source group pins a specific build, so there is no standing to enforce. Set `TARGET_STANDING` if you want to enforce one anyway
+
 **Response shows 207 (partial success)**
-- Some API operations failed. Check the `errors` array in the response
+- Some API operations failed. Check the `errors` array in the response -- each entry carries the Falcon API's own status and message
+- Only hosts whose add/remove call succeeded are listed in `added_hosts` / `removed_hosts`
 - Common cause: rate limiting on very large batch operations (thousands of hosts)
+
+**Response is a 4xx/5xx instead of 200/207**
+- 400: a setting is missing or invalid (the message names it)
+- Any other status from reading the source policy or force group is the Falcon API's own error, passed through unchanged
+
+---
+
+## Development
+
+Run each function's tests in a virtual environment (CI uses Python 3.14):
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r functions/enforce-grace-period/requirements.txt pytest
+(cd functions/enforce-grace-period && ../../.venv/bin/python -m pytest -q)
+(cd functions/update-sensor-tracker && ../../.venv/bin/python -m pytest -q)
+```
+
+A repo-root `.venv` is never deployed. `__pycache__/` directories left by test runs are excluded through the manifest's `ignored` list.
+
+CI (`.github/workflows/ci.yml`) runs both test suites, builds the UI, and fails if the committed `src/dist` doesn't match the source.
 
 ---
 
 ## Project Structure
 
 ```
-Sensor Update Enforcer/
+.
 ├── manifest.yml                           # Foundry app manifest
 ├── README.md
 ├── ARCHITECTURE.md                        # Detailed flow diagram (Mermaid)
@@ -320,6 +375,7 @@ Sensor Update Enforcer/
 ├── ui/
 │   └── pages/
 │       └── Sensor Release Tracker/        # UI page: release standings dashboard (React + Vite)
-└── workflows/
-    └── workflow.yml                       # Bundled scheduled workflow (provisions on install)
+├── workflows/
+│   └── workflow.yml                       # Bundled scheduled workflow (provisions on install)
+└── .github/workflows/ci.yml               # Tests + UI build check
 ```

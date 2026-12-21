@@ -1,30 +1,33 @@
 import FalconApi from '@crowdstrike/foundry-js';
-import { createContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useEffect, useMemo, useState } from 'react';
 
 const FalconApiContext = createContext(null);
 
-function useFalconApiContext() {
-  const [isInitialized, setIsInitialized] = useState(false);
-  const falcon = useMemo(() => new FalconApi(), []);
-  // isInitialized (React state) is the reactive dep — falcon.isConnected is a
-  // plain property and won't trigger recomputation on its own.
-  const navigation = useMemo(() => (isInitialized ? falcon.navigation : undefined), [isInitialized, falcon]);
+// The Falcon console always renders the page in an iframe. Opened directly in
+// a browser there is no host to connect to, so the page previews sample data.
+const isEmbedded = window.parent !== window;
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      // connect() never resolves outside the Falcon console — the timeout lets
-      // a plain-browser preview render (Home falls back to sample data).
-      await Promise.race([
-        falcon.connect(),
-        new Promise((resolve) => setTimeout(resolve, 3000)),
-      ]);
-      if (!cancelled) setIsInitialized(true);
-    })();
-    return () => { cancelled = true; };
+function useFalconApiContext() {
+  const falcon = useMemo(() => new FalconApi(), []);
+  // 'connecting' | 'connected' | 'failed' | 'preview'
+  const [status, setStatus] = useState(isEmbedded ? 'connecting' : 'preview');
+
+  const connect = useCallback(async () => {
+    setStatus('connecting');
+    try {
+      await falcon.connect(); // rejects by itself if the console doesn't answer
+      setStatus(falcon.isConnected ? 'connected' : 'failed');
+    } catch (err) {
+      console.error('Falcon connection error:', err);
+      setStatus('failed');
+    }
   }, [falcon]);
 
-  return { falcon, navigation, isInitialized };
+  useEffect(() => {
+    if (isEmbedded) connect();
+  }, [connect]);
+
+  return { falcon, status, connect };
 }
 
 export { useFalconApiContext, FalconApiContext };

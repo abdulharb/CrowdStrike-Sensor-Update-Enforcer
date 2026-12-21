@@ -11,6 +11,7 @@ ignored:
     - .+/node_modules/.+
     - .+/venv$
     - .+/venv/.+
+    - '(^|/)__pycache__(/|$)'
 ui:
     homepage: pages.sensor_release_tracker
     extensions: []
@@ -90,6 +91,7 @@ functions:
         DEBUG_MODE: "true"
         FORCE_UPDATE_GROUP_ID: 03785fa2701d4f27b2be8e211be83b6c
         GRACE_PERIOD_DAYS: "3"
+        MAX_HOSTS_PER_RUN: "500"
         PLATFORMS: windows,mac,linux
         SOURCE_GROUP_ID: 5d843342754442dab0c0a94e093aa18c
       handlers:

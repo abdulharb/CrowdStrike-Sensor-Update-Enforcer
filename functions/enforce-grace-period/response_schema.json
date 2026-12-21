@@ -80,7 +80,8 @@
                             "grace_period_expired": { "type": "boolean" },
                             "days_since_release": { "type": "number" },
                             "stale_hosts_found": { "type": "integer" },
-                            "hosts_added": { "type": "integer" }
+                            "hosts_added": { "type": "integer" },
+                            "hosts_deferred": { "type": "integer", "description": "Stale hosts left for later runs because MAX_HOSTS_PER_RUN was reached" }
                         }
                     }
                 },
@@ -101,7 +102,7 @@
         },
         "errors": {
             "type": "array",
-            "description": "List of errors encountered, or null if none",
+            "description": "List of errors encountered, empty if none",
             "items": {
                 "type": "object",
                 "properties": {

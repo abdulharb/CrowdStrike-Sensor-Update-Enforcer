@@ -1,34 +1,41 @@
 import React from "react";
-import { HashRouter, Routes, Route, Navigate } from "react-router-dom";
+import ReactDOM from "react-dom/client";
+import SlSpinner from "@shoelace-style/shoelace/dist/react/spinner/index.js";
+import { LoadError } from "./components/load-error";
 import {
   useFalconApiContext,
   FalconApiContext,
 } from "./contexts/falcon-api-context";
 import { Home } from "./routes/home";
-import ReactDOM from "react-dom/client";
-import "@shoelace-style/shoelace/dist/components/spinner/spinner.js";
 
+// Single-view page: no router needed. Home renders for any path, including
+// the nav link's /sensor-release-tracker.
 function App() {
-  const { falcon, navigation, isInitialized } = useFalconApiContext();
+  const { falcon, status, connect } = useFalconApiContext();
 
-  if (!isInitialized) {
+  if (status === "connecting") {
     return (
       <div style={{ display: "flex", justifyContent: "center", alignItems: "center", minHeight: "100vh" }}>
-        <sl-spinner style={{ fontSize: "2.5rem" }} />
+        <SlSpinner style={{ fontSize: "2.5rem" }} />
       </div>
+    );
+  }
+
+  // Never fall back to sample data here: inside the console it could pass as live.
+  if (status === "failed") {
+    return (
+      <LoadError
+        title="Couldn't connect to the Falcon console"
+        message="The console didn't respond, so no sensor data was loaded."
+        onRetry={connect}
+      />
     );
   }
 
   return (
     <React.StrictMode>
-      <FalconApiContext.Provider value={{ falcon, navigation, isInitialized }}>
-        <HashRouter>
-          <Routes>
-            <Route path="/" element={<Home />} />
-            <Route path="/sensor-release-tracker" element={<Home />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </HashRouter>
+      <FalconApiContext.Provider value={{ falcon, isPreview: status === "preview" }}>
+        <Home />
       </FalconApiContext.Provider>
     </React.StrictMode>
   );
